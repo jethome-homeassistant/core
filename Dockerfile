@@ -4,6 +4,7 @@
 # To update, run python3 -m script.hassfest -p docker
 ARG BUILD_FROM
 FROM ${BUILD_FROM}
+ARG UV_HTTP_TIMEOUT
 
 LABEL \
     io.hass.type="core" \
