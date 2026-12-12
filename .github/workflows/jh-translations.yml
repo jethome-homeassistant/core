@@ -80,6 +80,34 @@ jobs:
           WEBLATE_TOKEN: ${{ secrets.WEBLATE_TOKEN }}
         run: |
           set -e
+          # Weblate processes a replaced source in a background task (all languages of the
+          # component, about two hours for core). While it runs the component is locked:
+          # uploads block and repository operations answer 423. Wait for the task instead of
+          # retrying blindly; give up after WEBLATE_TASK_TIMEOUT seconds.
+          wait_background_task() {
+            local deadline=$(( $(date +%s) + ${WEBLATE_TASK_TIMEOUT:-14400} ))
+            local task_id state
+            while :; do
+              state=""
+              if curl -fsSL -H "Authorization: Token $WEBLATE_TOKEN" \
+                "$WEBLATE_URL/api/components/$WEBLATE_PROJECT/$WEBLATE_COMPONENT/" \
+                -o /tmp/weblate-task-component.json; then
+                task_id=$(jq -r '.task_url // empty | rtrimstr("/") | split("/") | last' /tmp/weblate-task-component.json)
+                [ -z "$task_id" ] && return 0
+                if curl -fsSL -H "Authorization: Token $WEBLATE_TOKEN" \
+                  "$WEBLATE_URL/api/tasks/$task_id/" -o /tmp/weblate-task.json; then
+                  state=$(jq -r '"\(.completed) \(.progress)"' /tmp/weblate-task.json)
+                  [ "${state%% *}" = "true" ] && return 0
+                fi
+              fi
+              if [ "$(date +%s)" -ge "$deadline" ]; then
+                echo "Weblate background task ${task_id:-?} not finished in time (${state:-no status})"
+                return 1
+              fi
+              echo "Weblate background task ${task_id:-?}: ${state:-no status}"
+              sleep 60
+            done
+          }
           # Map existing Weblate translations: filename -> language code
           curl -fsSL -H "Authorization: Token $WEBLATE_TOKEN" \
             "$WEBLATE_URL/api/components/$WEBLATE_PROJECT/$WEBLATE_COMPONENT/translations/?page_size=100" \
@@ -122,9 +150,14 @@ jobs:
                   cat /tmp/weblate-response.json
                   exit 1
                 fi
-                echo "Component locked, retry in 30s (attempt $attempt)"
-                sleep 30
+                echo "Component locked, waiting for the background task (attempt $attempt)"
+                wait_background_task
+                sleep 5
               done
+              if [ "$http" != "201" ] && [ "$http" != "409" ]; then
+                echo "Failed to add language $lang: component still locked (HTTP $http)"
+                exit 1
+              fi
             fi
             # Without conflicts Weblate skips strings that are already translated
             upload_args=(-F "conflicts=replace-translated")
@@ -147,10 +180,17 @@ jobs:
                 cat /tmp/weblate-response.json
                 exit 1
               fi
-              echo "Component locked, retry in 30s (attempt $attempt)"
-              sleep 30
+              echo "Component locked, waiting for the background task (attempt $attempt)"
+              wait_background_task
+              sleep 5
             done
+            if [ "$http" != "200" ]; then
+              echo "Upload of $lang failed: component still locked (HTTP $http)"
+              exit 1
+            fi
             if [ "$code" = "$source_lang" ]; then
+              # The replaced source is processed in the background; rescan only after it
+              wait_background_task
               # Re-scan component files after the template replacement
               for attempt in 1 2 3 4 5; do
                 http=$(curl -sS -o /tmp/weblate-response.json -w '%{http_code}' \
@@ -167,9 +207,16 @@ jobs:
                   cat /tmp/weblate-response.json
                   exit 1
                 fi
-                echo "Component locked, retry in 30s (attempt $attempt)"
-                sleep 30
+                echo "Component locked, waiting for the background task (attempt $attempt)"
+                wait_background_task
+                sleep 5
               done
+              if [ "$http" != "200" ]; then
+                echo "Repository file-scan failed: component still locked (HTTP $http)"
+                exit 1
+              fi
+              # The rescan may schedule another update of the component
+              wait_background_task
             fi
             echo "::endgroup::"
           done
