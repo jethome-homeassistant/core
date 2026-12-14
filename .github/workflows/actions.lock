@@ -79,7 +79,6 @@ workflows:
     '.github/workflows/jh-translations.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0'
-        - 'transifex/cli-action@584fd205cbe598773b5a81ce711fa44842678189'
     '.github/workflows/jh-wheels.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
@@ -456,8 +455,3 @@ dependencies:
         commit: 'sha1-881c63bd87e38389154debd8331404ce7ca8a3ab'
         owner_id: 71096353
         repo_id: 351211695
-    'transifex/cli-action@584fd205cbe598773b5a81ce711fa44842678189':
-        ref: 'v2'
-        commit: 'sha1-584fd205cbe598773b5a81ce711fa44842678189'
-        owner_id: 22542
-        repo_id: 588511393
