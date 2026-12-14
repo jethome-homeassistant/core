@@ -16,23 +16,62 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: ${{ github.workflow }}
-  cancel-in-progress: true
-
 env:
   WEBLATE_PROJECT: homeassistant
-  WEBLATE_COMPONENT: core
 
 jobs:
-  upload:
-    name: Upload
+  targets:
+    name: Select Weblate components
     if: github.repository_owner == 'jethome-homeassistant'
     runs-on: ${{ vars.RUNNER }}
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - name: Map branches to Weblate components
+        id: select
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref_name }}
+        run: |
+          set -e
+          # Each branch line has its own component, so a source replace from one
+          # line never deletes the strings of the other. Weblate propagates
+          # translations of identical strings between the components.
+          component() {
+            case "$1" in
+              dev|dev-jethub) echo core-dev ;;
+              *) echo core ;;
+            esac
+          }
+          # Scheduled runs start only from the default branch: refresh both lines
+          if [ "$EVENT" = "schedule" ]; then
+            refs="dev-jethub master-jethub"
+          else
+            refs="$REF"
+          fi
+          matrix=$(for ref in $refs; do
+            jq -nc --arg ref "$ref" --arg component "$(component "$ref")" \
+              '{ref: $ref, component: $component}'
+          done | jq -sc '{include: .}')
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  upload:
+    name: Upload (${{ matrix.ref }} -> ${{ matrix.component }})
+    needs: targets
+    runs-on: ${{ vars.RUNNER }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.targets.outputs.matrix) }}
+    concurrency:
+      group: ${{ github.workflow }}-${{ matrix.component }}
+      cancel-in-progress: true
+    env:
+      WEBLATE_COMPONENT: ${{ matrix.component }}
     steps:
       - name: Checkout the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ matrix.ref }}
           persist-credentials: false
 
       - name: Set up Python
