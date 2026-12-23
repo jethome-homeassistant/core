@@ -60,12 +60,12 @@ jobs:
 
       - name: Get version
         id: version
-        uses: jethome-homeassistant/actions/helpers/version@6b817b991db0d75d4389400aa450fe0c2b5c1ccc # 2026.11.0
+        uses: jethome-homeassistant/actions/helpers/version@aafd40c1fbd1172b7b5b81b3c1802a260089153f # master-jethub
         with:
           type: ${{ env.BUILD_TYPE }}
 
       - name: Verify version
-        uses: jethome-homeassistant/actions/helpers/verify-version@6b817b991db0d75d4389400aa450fe0c2b5c1ccc # 2026.11.0
+        uses: jethome-homeassistant/actions/helpers/verify-version@aafd40c1fbd1172b7b5b81b3c1802a260089153f # master-jethub
         with:
           ignore-dev: true
 
