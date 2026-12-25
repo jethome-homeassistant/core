@@ -59,6 +59,9 @@ jobs:
     name: Upload (${{ matrix.ref }} -> ${{ matrix.component }})
     needs: targets
     runs-on: ${{ vars.RUNNER }}
+    # A source update takes about two hours, a full upload of all languages up to
+    # three more; the default limit is six hours
+    timeout-minutes: 720
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.targets.outputs.matrix) }}
@@ -119,23 +122,37 @@ jobs:
           WEBLATE_TOKEN: ${{ secrets.WEBLATE_TOKEN }}
         run: |
           set -e
-          # Weblate processes a replaced source in a background task (all languages of the
-          # component, about two hours for core). While it runs the component is locked:
-          # uploads block and repository operations answer 423. Wait for the task instead of
-          # retrying blindly; give up after WEBLATE_TASK_TIMEOUT seconds.
+          # Upload every language as a Weblate background task and wait for its result: the
+          # request itself returns at once, so no proxy timeout applies to the processing.
+          # A failed language does not stop the rest; the step fails at the end.
+          api="$WEBLATE_URL/api"
+          component_path="$WEBLATE_PROJECT/$WEBLATE_COMPONENT"
+          response=/tmp/weblate-response.json
+          failed=()
+
+          # Run a request, store the body in $response and the HTTP status in $http
+          # (000 when there is no response).
+          request() {
+            : > "$response"
+            http=$(curl -sS -o "$response" -w '%{http_code}' \
+              -H "Authorization: Token $WEBLATE_TOKEN" "$@") || http=000
+          }
+
+          # Wait for the background task of the component (update after a source replace,
+          # about two hours for core). While it runs the component is locked: repository
+          # operations answer 423. Give up after WEBLATE_TASK_TIMEOUT seconds.
           wait_background_task() {
             local deadline=$(( $(date +%s) + ${WEBLATE_TASK_TIMEOUT:-14400} ))
             local task_id state
             while :; do
               state=""
-              if curl -fsSL -H "Authorization: Token $WEBLATE_TOKEN" \
-                "$WEBLATE_URL/api/components/$WEBLATE_PROJECT/$WEBLATE_COMPONENT/" \
-                -o /tmp/weblate-task-component.json; then
-                task_id=$(jq -r '.task_url // empty | rtrimstr("/") | split("/") | last' /tmp/weblate-task-component.json)
+              request "$api/components/$component_path/"
+              if [ "$http" = "200" ]; then
+                task_id=$(jq -r '.task_url // empty | rtrimstr("/") | split("/") | last' "$response")
                 [ -z "$task_id" ] && return 0
-                if curl -fsSL -H "Authorization: Token $WEBLATE_TOKEN" \
-                  "$WEBLATE_URL/api/tasks/$task_id/" -o /tmp/weblate-task.json; then
-                  state=$(jq -r '"\(.completed) \(.progress)"' /tmp/weblate-task.json)
+                request "$api/tasks/$task_id/"
+                if [ "$http" = "200" ]; then
+                  state=$(jq -r '"\(.completed) \(.progress)"' "$response")
                   [ "${state%% *}" = "true" ] && return 0
                 fi
               fi
@@ -144,118 +161,156 @@ jobs:
                 return 1
               fi
               echo "Weblate background task ${task_id:-?}: ${state:-no status}"
-              sleep 60
+              sleep "${WEBLATE_POLL_INTERVAL:-60}"
             done
           }
-          # Map existing Weblate translations: filename -> language code
-          curl -fsSL -H "Authorization: Token $WEBLATE_TOKEN" \
-            "$WEBLATE_URL/api/components/$WEBLATE_PROJECT/$WEBLATE_COMPONENT/translations/?page_size=100" \
-            -o /tmp/weblate-translations.json \
-            || { echo "Weblate: failed to list translations, check WEBLATE_URL/WEBLATE_TOKEN and the component"; exit 1; }
-          existing=$(jq -r 'if .results then .results[] | "\(.filename) \(.language.code)" else error("unexpected response") end' /tmp/weblate-translations.json)
-          curl -fsSL -H "Authorization: Token $WEBLATE_TOKEN" \
-            "$WEBLATE_URL/api/components/$WEBLATE_PROJECT/$WEBLATE_COMPONENT/" \
-            -o /tmp/weblate-component.json \
-            || { echo "Weblate: failed to get the component"; exit 1; }
-          source_lang=$(jq -r '.source_language.code' /tmp/weblate-component.json)
 
-          # Upload the source language first, so new source strings are visible to the rest
-          files=(build/translations-download/en.json)
-          for f in build/translations-download/*.json; do
-            if [ "$f" != "build/translations-download/en.json" ]; then
-              files+=("$f")
+          # Wait for an upload task. Weblate reports an upload error as a completed task
+          # with "detail" in the result; only a result with "accepted" is a success.
+          wait_upload_task() {
+            local task_id=$1
+            local deadline=$(( $(date +%s) + ${WEBLATE_UPLOAD_TIMEOUT:-7200} ))
+            local missing=0
+            while :; do
+              request "$api/tasks/$task_id/"
+              if [ "$http" = "200" ]; then
+                missing=0
+                if [ "$(jq -r '.completed' "$response")" = "true" ]; then
+                  if jq -e '.result | type == "object" and (.accepted | type == "number")' "$response" > /dev/null; then
+                    jq -c '.result | {accepted, skipped, not_found, total}' "$response"
+                    return 0
+                  fi
+                  echo "Weblate upload task $task_id failed:"
+                  jq -c '.result' "$response"
+                  return 1
+                fi
+              elif [ "$http" = "404" ]; then
+                missing=$(( missing + 1 ))
+                if [ "$missing" -ge 5 ]; then
+                  echo "Weblate upload task $task_id is gone, its result is unknown"
+                  return 1
+                fi
+              fi
+              if [ "$(date +%s)" -ge "$deadline" ]; then
+                echo "Weblate upload task $task_id not finished in time (HTTP $http)"
+                return 1
+              fi
+              sleep "${WEBLATE_UPLOAD_POLL_INTERVAL:-10}"
+            done
+          }
+
+          # Send a request until it is accepted. A locked component is waited for; a lost
+          # connection or a proxy error is retried, repeating an upload is harmless.
+          request_with_retry() {
+            local attempt
+            for attempt in 1 2 3 4 5; do
+              request "$@"
+              case "$http" in
+                423|429)
+                  echo "Component locked, waiting for the background task (attempt $attempt)"
+                  wait_background_task || return 1
+                  http=423
+                  sleep 5
+                  ;;
+                000|502|503|504)
+                  echo "No answer from Weblate (HTTP $http, attempt $attempt)"
+                  sleep "${WEBLATE_RETRY_DELAY:-30}"
+                  ;;
+                *) return 0 ;;
+              esac
+            done
+            return 1
+          }
+
+          # upload FILE LANGUAGE_CODE [curl arguments]
+          upload() {
+            local file=$1 code=$2 task_id
+            shift 2
+            if ! request_with_retry -X POST -F "file=@$file" -F "background=true" "$@" \
+              "$api/translations/$component_path/$code/file/"; then
+              echo "Upload of $code failed (HTTP $http)"
+              return 1
             fi
-          done
+            # Weblate before background uploads processes the file within the request
+            if [ "$http" = "200" ] && jq -ce '.accepted | type == "number"' "$response" > /dev/null; then
+              jq -c '{accepted, skipped, not_found, total}' "$response"
+              return 0
+            fi
+            if [ "$http" != "202" ]; then
+              echo "Upload of $code failed (HTTP $http)"
+              cat "$response"
+              return 1
+            fi
+            task_id=$(jq -r '.task_url // empty | rtrimstr("/") | split("/") | last' "$response")
+            if [ -z "$task_id" ]; then
+              echo "Upload of $code returned no task"
+              cat "$response"
+              return 1
+            fi
+            wait_upload_task "$task_id"
+          }
 
-          for f in "${files[@]}"; do
+          # Create a missing translation; 409 means that it already exists.
+          add_language() {
+            local code=$1
+            if request_with_retry -X POST -H "Content-Type: application/json" \
+              -d "{\"language_code\": \"$code\"}" \
+              "$api/components/$component_path/translations/"; then
+              [ "$http" = "201" ] || [ "$http" = "409" ] && return 0
+            fi
+            echo "Failed to add language $code (HTTP $http)"
+            cat "$response"
+            return 1
+          }
+
+          # Map existing Weblate translations: filename -> language code
+          request "$api/components/$component_path/translations/?page_size=100"
+          existing=$(jq -er 'if .results then .results[] | "\(.filename) \(.language.code)" else error("unexpected response") end' "$response") \
+            || { echo "Weblate: failed to list translations (HTTP $http), check WEBLATE_URL/WEBLATE_TOKEN and the component"; exit 1; }
+          request "$api/components/$component_path/"
+          source_lang=$(jq -er '.source_language.code' "$response") \
+            || { echo "Weblate: failed to get the component (HTTP $http)"; exit 1; }
+
+          # The source language goes first, so new source strings are visible to the rest;
+          # without it the other languages cannot be uploaded. A monolingual source
+          # translation can only be fully replaced.
+          echo "::group::en"
+          upload build/translations-download/en.json "$source_lang" -F "method=replace"
+          # The replaced source is processed in the background; rescan only after it
+          wait_background_task
+          # Re-scan component files after the template replacement
+          request_with_retry -X POST -H "Content-Type: application/json" \
+            -d '{"operation": "file-scan"}' \
+            "$api/components/$component_path/repository/" || true
+          if [ "$http" != "200" ]; then
+            echo "Repository file-scan failed (HTTP $http)"
+            cat "$response"
+            exit 1
+          fi
+          # The rescan may schedule another update of the component
+          wait_background_task
+          echo "::endgroup::"
+
+          for f in build/translations-download/*.json; do
             lang=$(basename "$f" .json)
+            [ "$lang" = "en" ] && continue
             echo "::group::$lang"
             code=$(printf '%s\n' "$existing" | awk -v file="$lang.json" '$1 == file {print $2}')
             if [ -z "$code" ]; then
               # New language: create the translation first
               code=${lang//-/_}
-              for attempt in 1 2 3 4 5; do
-                http=$(curl -sS -o /tmp/weblate-response.json -w '%{http_code}' \
-                  -X POST \
-                  -H "Authorization: Token $WEBLATE_TOKEN" \
-                  -H "Content-Type: application/json" \
-                  -d "{\"language_code\": \"$code\"}" \
-                  "$WEBLATE_URL/api/components/$WEBLATE_PROJECT/$WEBLATE_COMPONENT/translations/")
-                if [ "$http" = "201" ] || [ "$http" = "409" ]; then
-                  break
-                fi
-                if [ "$http" != "423" ] && [ "$http" != "429" ]; then
-                  echo "Failed to add language $lang (HTTP $http)"
-                  cat /tmp/weblate-response.json
-                  exit 1
-                fi
-                echo "Component locked, waiting for the background task (attempt $attempt)"
-                wait_background_task
-                sleep 5
-              done
-              if [ "$http" != "201" ] && [ "$http" != "409" ]; then
-                echo "Failed to add language $lang: component still locked (HTTP $http)"
-                exit 1
+              if ! add_language "$code"; then
+                failed+=("$lang")
+                echo "::endgroup::"
+                continue
               fi
             fi
             # Without conflicts Weblate skips strings that are already translated
-            upload_args=(-F "conflicts=replace-translated")
-            if [ "$code" = "$source_lang" ]; then
-              # Monolingual source translation can only be fully replaced
-              upload_args=(-F "method=replace")
-            fi
-            for attempt in 1 2 3 4 5; do
-              http=$(curl -sS -o /tmp/weblate-response.json -w '%{http_code}' \
-                -X POST \
-                -H "Authorization: Token $WEBLATE_TOKEN" \
-                -F "file=@$f" \
-                "${upload_args[@]}" \
-                "$WEBLATE_URL/api/translations/$WEBLATE_PROJECT/$WEBLATE_COMPONENT/$code/file/")
-              if [ "$http" = "200" ]; then
-                break
-              fi
-              if [ "$http" != "423" ] && [ "$http" != "429" ]; then
-                echo "Upload of $lang failed (HTTP $http)"
-                cat /tmp/weblate-response.json
-                exit 1
-              fi
-              echo "Component locked, waiting for the background task (attempt $attempt)"
-              wait_background_task
-              sleep 5
-            done
-            if [ "$http" != "200" ]; then
-              echo "Upload of $lang failed: component still locked (HTTP $http)"
-              exit 1
-            fi
-            if [ "$code" = "$source_lang" ]; then
-              # The replaced source is processed in the background; rescan only after it
-              wait_background_task
-              # Re-scan component files after the template replacement
-              for attempt in 1 2 3 4 5; do
-                http=$(curl -sS -o /tmp/weblate-response.json -w '%{http_code}' \
-                  -X POST \
-                  -H "Authorization: Token $WEBLATE_TOKEN" \
-                  -H "Content-Type: application/json" \
-                  -d '{"operation": "file-scan"}' \
-                  "$WEBLATE_URL/api/components/$WEBLATE_PROJECT/$WEBLATE_COMPONENT/repository/")
-                if [ "$http" = "200" ]; then
-                  break
-                fi
-                if [ "$http" != "423" ] && [ "$http" != "429" ]; then
-                  echo "Repository file-scan failed (HTTP $http)"
-                  cat /tmp/weblate-response.json
-                  exit 1
-                fi
-                echo "Component locked, waiting for the background task (attempt $attempt)"
-                wait_background_task
-                sleep 5
-              done
-              if [ "$http" != "200" ]; then
-                echo "Repository file-scan failed: component still locked (HTTP $http)"
-                exit 1
-              fi
-              # The rescan may schedule another update of the component
-              wait_background_task
-            fi
+            upload "$f" "$code" -F "conflicts=replace-translated" || failed+=("$lang")
             echo "::endgroup::"
           done
+
+          if [ "${#failed[@]}" -gt 0 ]; then
+            echo "::error::Upload failed for: ${failed[*]}"
+            exit 1
+          fi
