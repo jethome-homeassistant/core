@@ -141,20 +141,26 @@ jobs:
 
           # Wait for the background task of the component (update after a source replace,
           # about two hours for core). While it runs the component is locked: repository
-          # operations answer 423. Give up after WEBLATE_TASK_TIMEOUT seconds.
+          # operations answer 423. Give up after WEBLATE_TASK_TIMEOUT seconds. The component
+          # names only a running task, so its id is kept to read the result: on success
+          # $response holds the finished task, if there was one.
           wait_background_task() {
             local deadline=$(( $(date +%s) + ${WEBLATE_TASK_TIMEOUT:-14400} ))
-            local task_id state
+            local task_id="" running state
             while :; do
               state=""
               request "$api/components/$component_path/"
               if [ "$http" = "200" ]; then
-                task_id=$(jq -r '.task_url // empty | rtrimstr("/") | split("/") | last' "$response")
+                running=$(jq -r '.task_url // empty | rtrimstr("/") | split("/") | last' "$response")
+                task_id=${running:-$task_id}
                 [ -z "$task_id" ] && return 0
                 request "$api/tasks/$task_id/"
                 if [ "$http" = "200" ]; then
                   state=$(jq -r '"\(.completed) \(.progress)"' "$response")
                   [ "${state%% *}" = "true" ] && return 0
+                elif [ "$http" = "404" ] && [ -z "$running" ]; then
+                  echo "Weblate background task $task_id is gone, its result is unknown"
+                  return 1
                 fi
               fi
               if [ "$(date +%s)" -ge "$deadline" ]; then
