@@ -289,6 +289,12 @@ jobs:
           fi
           # The rescan may schedule another update of the component
           wait_background_task
+          # A failed update is also a completed task, with the error text in the result
+          if jq -e '.result | type == "string"' "$response" > /dev/null; then
+            echo "Component update after the file-scan failed:"
+            jq -c '.result' "$response"
+            exit 1
+          fi
           echo "::endgroup::"
 
           for f in build/translations-download/*.json; do
