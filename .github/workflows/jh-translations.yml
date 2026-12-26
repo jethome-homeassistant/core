@@ -208,7 +208,8 @@ jobs:
               case "$http" in
                 423|429)
                   echo "Component locked, waiting for the background task (attempt $attempt)"
-                  wait_background_task || return 1
+                  # Polling the task overwrites $http, restore the status of the request
+                  wait_background_task || { http=423; return 1; }
                   http=423
                   sleep 5
                   ;;
@@ -279,10 +280,9 @@ jobs:
           # The replaced source is processed in the background; rescan only after it
           wait_background_task
           # Re-scan component files after the template replacement
-          request_with_retry -X POST -H "Content-Type: application/json" \
+          if ! request_with_retry -X POST -H "Content-Type: application/json" \
             -d '{"operation": "file-scan"}' \
-            "$api/components/$component_path/repository/" || true
-          if [ "$http" != "200" ]; then
+            "$api/components/$component_path/repository/" || [ "$http" != "200" ]; then
             echo "Repository file-scan failed (HTTP $http)"
             cat "$response"
             exit 1
