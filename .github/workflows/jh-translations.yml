@@ -172,11 +172,12 @@ jobs:
             done
           }
 
-          # Wait for an upload task. Weblate reports an upload error as a completed task
-          # with "detail" in the result; only a result with "accepted" is a success.
+          # wait_upload_task TASK_ID TIMEOUT
+          # Weblate reports an upload error as a completed task with "detail" in the
+          # result; only a result with "accepted" is a success.
           wait_upload_task() {
             local task_id=$1
-            local deadline=$(( $(date +%s) + ${WEBLATE_UPLOAD_TIMEOUT:-7200} ))
+            local deadline=$(( $(date +%s) + $2 ))
             local missing=0
             while :; do
               request "$api/tasks/$task_id/"
@@ -233,7 +234,12 @@ jobs:
           # upload FILE LANGUAGE_CODE [curl arguments]
           upload() {
             local file=$1 code=$2 task_id
+            local timeout=${WEBLATE_UPLOAD_TIMEOUT:-7200}
             shift 2
+            # The task of a source replace also updates all languages of the component
+            if [ "$code" = "$source_lang" ]; then
+              timeout=${WEBLATE_TASK_TIMEOUT:-14400}
+            fi
             if ! request_with_retry -X POST -F "file=@$file" -F "background=true" "$@" \
               "$api/translations/$component_path/$code/file/"; then
               echo "Upload of $code failed (HTTP $http)"
@@ -255,7 +261,7 @@ jobs:
               cat "$response"
               return 1
             fi
-            wait_upload_task "$task_id"
+            wait_upload_task "$task_id" "$timeout"
           }
 
           # Create a missing translation; 409 means that it already exists.
