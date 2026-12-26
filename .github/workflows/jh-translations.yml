@@ -131,10 +131,11 @@ jobs:
           failed=()
 
           # Run a request, store the body in $response and the HTTP status in $http
-          # (000 when there is no response).
+          # (000 when there is no response in time).
           request() {
             : > "$response"
             http=$(curl -sS -o "$response" -w '%{http_code}' \
+              --connect-timeout 30 --max-time "${WEBLATE_REQUEST_TIMEOUT:-900}" \
               -H "Authorization: Token $WEBLATE_TOKEN" "$@") || http=000
           }
 
