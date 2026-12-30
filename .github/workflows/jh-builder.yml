@@ -56,16 +56,16 @@ jobs:
 
       - name: Get information
         id: info
-        uses: jethome-homeassistant/actions/helpers/info@6b817b991db0d75d4389400aa450fe0c2b5c1ccc # 2026.11.0
+        uses: jethome-homeassistant/actions/helpers/info@458a4ee58b353264533bf7315f11bb3e48cf42cb # 2026.11.0-jh.1
 
       - name: Get version
         id: version
-        uses: jethome-homeassistant/actions/helpers/version@aafd40c1fbd1172b7b5b81b3c1802a260089153f # master-jethub
+        uses: jethome-homeassistant/actions/helpers/version@458a4ee58b353264533bf7315f11bb3e48cf42cb # 2026.11.0-jh.1
         with:
           type: ${{ env.BUILD_TYPE }}
 
       - name: Verify version
-        uses: jethome-homeassistant/actions/helpers/verify-version@aafd40c1fbd1172b7b5b81b3c1802a260089153f # master-jethub
+        uses: jethome-homeassistant/actions/helpers/verify-version@458a4ee58b353264533bf7315f11bb3e48cf42cb # 2026.11.0-jh.1
         with:
           ignore-dev: true
 
@@ -325,14 +325,14 @@ jobs:
           persist-credentials: false
 
       - name: Initialize git
-        uses: jethome-homeassistant/actions/helpers/git-init@6b817b991db0d75d4389400aa450fe0c2b5c1ccc # 2026.11.0
+        uses: jethome-homeassistant/actions/helpers/git-init@458a4ee58b353264533bf7315f11bb3e48cf42cb # 2026.11.0-jh.1
         with:
           name: ${{ secrets.GIT_NAME }}
           email: ${{ secrets.GIT_EMAIL }}
           token: ${{ secrets.GIT_TOKEN }}
 
       - name: Update version file
-        uses: jethome-homeassistant/actions/helpers/version-push@6b817b991db0d75d4389400aa450fe0c2b5c1ccc # 2026.11.0
+        uses: jethome-homeassistant/actions/helpers/version-push@458a4ee58b353264533bf7315f11bb3e48cf42cb # 2026.11.0-jh.1
         with:
           key: "homeassistant[]"
           key-description: "Home Assistant Core"
@@ -342,7 +342,7 @@ jobs:
 
       - name: Update version file (stable -> beta)
         if: needs.init.outputs.channel == 'stable'
-        uses: jethome-homeassistant/actions/helpers/version-push@6b817b991db0d75d4389400aa450fe0c2b5c1ccc # 2026.11.0
+        uses: jethome-homeassistant/actions/helpers/version-push@458a4ee58b353264533bf7315f11bb3e48cf42cb # 2026.11.0-jh.1
         with:
           key: "homeassistant[]"
           key-description: "Home Assistant Core"
