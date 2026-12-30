@@ -104,9 +104,16 @@ jobs:
           path.write_text(json.dumps(resolved, indent=4, sort_keys=True))
           PY
 
-      - name: Extract translations from upstream dev image
+      - name: Extract translations from the upstream image
         run: |
-          VERSION=$(curl -s https://version.home-assistant.io/dev.json | jq -r '.homeassistant."qemuarm-64"')
+          # The release line needs the translations of its own version: upstream dev
+          # has already dropped or renamed some of its strings
+          if [ "$WEBLATE_COMPONENT" = "core-dev" ]; then
+            VERSION=$(curl -s https://version.home-assistant.io/dev.json | jq -r '.homeassistant."qemuarm-64"')
+          else
+            VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          fi
+          echo "Upstream image version: $VERSION"
           docker create --platform linux/arm64 --name temp-core "ghcr.io/home-assistant/aarch64-homeassistant:$VERSION"
           docker cp temp-core:"/usr/src/homeassistant/homeassistant/components" build/upstream-components
           docker rm temp-core
